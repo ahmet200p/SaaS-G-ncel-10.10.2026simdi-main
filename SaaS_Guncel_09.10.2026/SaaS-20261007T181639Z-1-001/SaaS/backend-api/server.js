@@ -271,8 +271,33 @@ const ensureNeonTables = async () => {
       console.log('✅ [NEON_CONNECTED] Neon PostgreSQL veritabanı bağlantısı ve tabloları hazır.');
     }
 
-    // Tablolarda eksik olabilecek kolon ve indeks yamalarını (status, city, district vb.) garantiye al
+    // Tablolarda eksik olabilecek kolon ve indeks yamalarını (Role enum, status, city, district vb.) garantiye al
     const schemaPatches = [
+      `DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'Role') THEN CREATE TYPE "Role" AS ENUM ('ADMIN', 'BAYI', 'MUSTERI', 'SUPER_ADMIN', 'TENANT_ADMIN', 'CUSTOMER'); END IF; END$$;`,
+      `ALTER TYPE "Role" ADD VALUE IF NOT EXISTS 'ADMIN';`,
+      `ALTER TYPE "Role" ADD VALUE IF NOT EXISTS 'BAYI';`,
+      `ALTER TYPE "Role" ADD VALUE IF NOT EXISTS 'MUSTERI';`,
+      `ALTER TYPE "Role" ADD VALUE IF NOT EXISTS 'SUPER_ADMIN';`,
+      `ALTER TYPE "Role" ADD VALUE IF NOT EXISTS 'TENANT_ADMIN';`,
+      `ALTER TYPE "Role" ADD VALUE IF NOT EXISTS 'CUSTOMER';`,
+      `DO $$
+       DECLARE
+         col_udt TEXT;
+       BEGIN
+         SELECT udt_name INTO col_udt
+         FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = 'User' AND column_name = 'role';
+
+         IF col_udt IS NOT NULL AND col_udt <> 'Role' THEN
+           UPDATE "User" SET "role" = UPPER(TRIM("role"::text)) WHERE "role" IS NOT NULL;
+           UPDATE "User" SET "role" = 'MUSTERI'
+           WHERE "role" IS NULL
+              OR "role"::text NOT IN ('ADMIN', 'BAYI', 'MUSTERI', 'SUPER_ADMIN', 'TENANT_ADMIN', 'CUSTOMER');
+           ALTER TABLE "User" ALTER COLUMN "role" DROP DEFAULT;
+           ALTER TABLE "User" ALTER COLUMN "role" TYPE "Role" USING ("role"::text::"Role");
+           ALTER TABLE "User" ALTER COLUMN "role" SET DEFAULT 'MUSTERI'::"Role";
+         END IF;
+       END$$;`,
       `ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "status" TEXT DEFAULT 'PENDING';`,
       `ALTER TABLE "Tenant" ADD COLUMN IF NOT EXISTS "status" TEXT DEFAULT 'PENDING';`,
       `CREATE INDEX IF NOT EXISTS "User_status_idx" ON "User"("status");`,
@@ -360,6 +385,7 @@ const ensureNeonTables = async () => {
       `CREATE INDEX IF NOT EXISTS "NoHitLog_searchType_idx" ON "NoHitLog"("searchType");`,
       `CREATE INDEX IF NOT EXISTS "NoHitLog_userId_idx" ON "NoHitLog"("userId");`,
       `CREATE INDEX IF NOT EXISTS "NoHitLog_tenantId_idx" ON "NoHitLog"("tenantId");`,
+      `CREATE INDEX IF NOT EXISTS "NoHitLog_createdAt_idx" ON "NoHitLog"("createdAt");`,
       `CREATE TABLE IF NOT EXISTS "CustomerQuote" (
         "id" TEXT NOT NULL,
         "userId" TEXT,
@@ -378,6 +404,7 @@ const ensureNeonTables = async () => {
       `CREATE INDEX IF NOT EXISTS "CustomerQuote_userId_idx" ON "CustomerQuote"("userId");`,
       `CREATE INDEX IF NOT EXISTS "CustomerQuote_tenantId_idx" ON "CustomerQuote"("tenantId");`,
       `CREATE INDEX IF NOT EXISTS "CustomerQuote_customerName_idx" ON "CustomerQuote"("customerName");`,
+      `CREATE INDEX IF NOT EXISTS "CustomerQuote_createdAt_idx" ON "CustomerQuote"("createdAt");`,
       `UPDATE "Tenant" SET "status" = 'APPROVED' WHERE "status" IS NULL AND "isActive" = true;`,
       `UPDATE "Tenant" SET "status" = 'PENDING' WHERE "status" IS NULL AND "isActive" = false;`,
       `UPDATE "User" SET "status" = 'APPROVED' WHERE "status" IS NULL;`,
@@ -608,6 +635,7 @@ async function bootstrap() {
       console.log(`[PRODUCTION_MODE] Ortam: "${process.env.NODE_ENV || 'production'}". dev_pg_server ve otomatik tohumlama tamamen bypass edildi.`);
       await ensureNeonTables();
     }
+    app.locals.schemaVersion = '2026-11-09-role-enum';
   } catch (e) {
     console.error('[BOOTSTRAP_ERROR]:', e);
   }

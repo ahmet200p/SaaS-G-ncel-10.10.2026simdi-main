@@ -50,6 +50,31 @@ async function startServer() {
           CREATE TYPE "Role" AS ENUM ('ADMIN', 'BAYI', 'MUSTERI', 'SUPER_ADMIN', 'TENANT_ADMIN', 'CUSTOMER');
         END IF;
       END$$;
+    `);
+    for (const rVal of ['ADMIN', 'BAYI', 'MUSTERI', 'SUPER_ADMIN', 'TENANT_ADMIN', 'CUSTOMER']) {
+      try {
+        await activeDb.exec(`ALTER TYPE "Role" ADD VALUE IF NOT EXISTS '${rVal}';`);
+      } catch (_) {}
+    }
+    await activeDb.exec(`
+      DO $$
+      DECLARE
+        col_udt TEXT;
+      BEGIN
+        SELECT udt_name INTO col_udt
+        FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'User' AND column_name = 'role';
+
+        IF col_udt IS NOT NULL AND col_udt <> 'Role' THEN
+          UPDATE "User" SET "role" = UPPER(TRIM("role"::text)) WHERE "role" IS NOT NULL;
+          UPDATE "User" SET "role" = 'MUSTERI'
+          WHERE "role" IS NULL
+             OR "role"::text NOT IN ('ADMIN', 'BAYI', 'MUSTERI', 'SUPER_ADMIN', 'TENANT_ADMIN', 'CUSTOMER');
+          ALTER TABLE "User" ALTER COLUMN "role" DROP DEFAULT;
+          ALTER TABLE "User" ALTER COLUMN "role" TYPE "Role" USING ("role"::text::"Role");
+          ALTER TABLE "User" ALTER COLUMN "role" SET DEFAULT 'MUSTERI'::"Role";
+        END IF;
+      END$$;
       ALTER TABLE "Tenant" ADD COLUMN IF NOT EXISTS "customDomain" TEXT;
       ALTER TABLE "Tenant" ADD COLUMN IF NOT EXISTS "apiKeyHash" TEXT;
       ALTER TABLE "Tenant" ADD COLUMN IF NOT EXISTS "status" TEXT DEFAULT 'PENDING';

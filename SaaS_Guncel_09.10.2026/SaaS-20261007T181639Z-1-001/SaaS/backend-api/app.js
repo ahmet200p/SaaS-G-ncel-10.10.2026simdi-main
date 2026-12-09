@@ -263,7 +263,8 @@ app.get('/api/health', (req, res) => {
     status: 'UP',
     timestamp: new Date().toISOString(),
     service: 'B2B Multi-Tenant Spare Parts SaaS API',
-    uptime: process.uptime()
+    uptime: process.uptime(),
+    schemaVersion: app.locals.schemaVersion || null
   });
 });
 
