@@ -9,6 +9,13 @@ const prisma = require('../lib/prisma');
 const { verifyToken, checkSuperAdmin } = require('../middleware/auth');
 const { verifyTcKimlikWithNvi } = require('../lib/nviService');
 const tenantController = require('../controllers/tenantController');
+const {
+  isOdooConfigured,
+  healthCheck: odooHealthCheck,
+  fetchOdooStocks,
+  syncPrismaOrderToOdoo,
+  sanitizeErrorMessage: sanitizeOdooError
+} = require('../services/odooService');
 
 // Tüm süper admin rotalarına güvenlik katmanını uygula
 // Preflight (OPTIONS) istekleri güvenlik duvarına takılmadan doğrudan geçer
@@ -1125,6 +1132,231 @@ router.delete('/admins/:id', async (req, res) => {
       success: false,
       message: 'Admin yetkisi kaldırılırken sunucu hatası oluştu.',
       error: process.env.NODE_ENV === 'development' ? error.message : undefined
+    });
+  }
+});
+
+// ============================================================================
+// ODOO 18 COMMUNITY (HEADLESS ERP) YÖNETİM VE SENKRONİZASYON ROTALARI
+// Tüm rotalar üstteki `router.use(verifyToken, checkSuperAdmin)` koruması altındadır.
+// ============================================================================
+
+/**
+ * @route   GET /api/admin/odoo/health
+ * @desc    Odoo 18 ERP bağlantı durumunu ve oturum UID bilgisini döner.
+ * @access  Protected (SUPER_ADMIN)
+ */
+router.get('/odoo/health', async (req, res) => {
+  try {
+    const result = await odooHealthCheck();
+    return res.status(200).json({
+      success: result.ok,
+      configured: isOdooConfigured(),
+      ok: result.ok,
+      uid: result.uid,
+      error: result.error
+    });
+  } catch (error) {
+    const safeError = sanitizeOdooError(error);
+    console.error('[SUPER_ADMIN_ODOO_HEALTH_ERROR]:', safeError);
+    return res.status(500).json({
+      success: false,
+      configured: isOdooConfigured(),
+      ok: false,
+      uid: null,
+      error: safeError
+    });
+  }
+});
+
+/**
+ * @route   POST /api/admin/odoo/sync-stock
+ * @desc    Odoo'dan stokları çeker, Prisma Product.oeNumber ile eşleşen ürünlerin
+ *          Product.odooProductId ve TenantProduct.stock (negatifse 0) alanlarını günceller.
+ * @access  Protected (SUPER_ADMIN)
+ */
+router.post('/odoo/sync-stock', async (req, res) => {
+  try {
+    if (!isOdooConfigured()) {
+      return res.status(503).json({
+        success: false,
+        message: 'Odoo ERP entegrasyonu yapılandırılmamış (eksik ortam değişkeni).'
+      });
+    }
+
+    const filterTenantId = req.body && req.body.tenantId ? String(req.body.tenantId).trim() : null;
+    const odooProducts = await fetchOdooStocks();
+    const totalOdooProducts = odooProducts.length;
+
+    const prismaProducts = await prisma.product.findMany({
+      select: {
+        id: true,
+        oeNumber: true,
+        odooProductId: true
+      }
+    });
+
+    const productByOeMap = new Map();
+    for (const prod of prismaProducts) {
+      if (prod.oeNumber) {
+        productByOeMap.set(prod.oeNumber.trim().toUpperCase(), prod);
+      }
+    }
+
+    let updatedCount = 0;
+    let skippedCount = 0;
+
+    for (const odooProd of odooProducts) {
+      const normalizedCode = String(odooProd.default_code || '').trim().toUpperCase();
+      const matchedProduct = productByOeMap.get(normalizedCode);
+
+      if (!matchedProduct) {
+        skippedCount++;
+        continue;
+      }
+
+      const safeStock = Math.max(0, Math.floor(Number(odooProd.qty_available) || 0));
+
+      await prisma.product.update({
+        where: { id: matchedProduct.id },
+        data: { odooProductId: Number(odooProd.id) }
+      });
+
+      const tenantProductWhere = filterTenantId
+        ? { productId: matchedProduct.id, tenantId: filterTenantId }
+        : { productId: matchedProduct.id };
+
+      await prisma.tenantProduct.updateMany({
+        where: tenantProductWhere,
+        data: { stock: safeStock }
+      });
+
+      updatedCount++;
+    }
+
+    return res.status(200).json({
+      success: true,
+      totalOdooProducts,
+      updatedCount,
+      skippedCount
+    });
+  } catch (error) {
+    const safeError = sanitizeOdooError(error);
+    console.error('[SUPER_ADMIN_ODOO_SYNC_STOCK_ERROR]:', safeError);
+    return res.status(502).json({
+      success: false,
+      message: 'Odoo stok senkronizasyonu sırasında hata oluştu.',
+      error: safeError
+    });
+  }
+});
+
+/**
+ * @route   POST /api/admin/odoo/orders/:id/sync
+ * @desc    Odoo'ya aktarılamamış (FAILED veya odooOrderId: null) bir siparişi manuel olarak
+ *          tekrar Odoo ERP'ye göndermeyi dener ve sonucu döner.
+ * @access  Protected (SUPER_ADMIN)
+ */
+router.post('/odoo/orders/:id/sync', async (req, res) => {
+  try {
+    if (!isOdooConfigured()) {
+      return res.status(503).json({
+        success: false,
+        message: 'Odoo ERP entegrasyonu yapılandırılmamış (eksik ortam değişkeni).'
+      });
+    }
+
+    const orderIdentifier = String(req.params.id || '').trim();
+    if (!orderIdentifier) {
+      return res.status(400).json({
+        success: false,
+        message: 'Geçerli bir sipariş kimliği belirtilmelidir.'
+      });
+    }
+
+    let order = await prisma.order.findUnique({
+      where: { id: orderIdentifier },
+      select: {
+        id: true,
+        orderNumber: true,
+        odooOrderId: true,
+        odooSyncStatus: true,
+        odooSyncError: true
+      }
+    });
+
+    if (!order) {
+      order = await prisma.order.findUnique({
+        where: { orderNumber: orderIdentifier },
+        select: {
+          id: true,
+          orderNumber: true,
+          odooOrderId: true,
+          odooSyncStatus: true,
+          odooSyncError: true
+        }
+      });
+    }
+
+    if (!order) {
+      return res.status(404).json({
+        success: false,
+        message: 'Belirtilen sipariş bulunamadı.'
+      });
+    }
+
+    const forceResync = req.query.force === 'true' || (req.body && req.body.force === true);
+    if (order.odooOrderId && order.odooSyncStatus === 'SYNCED' && !forceResync) {
+      return res.status(200).json({
+        success: true,
+        alreadySynced: true,
+        message: `Sipariş #${order.orderNumber} zaten Odoo'ya aktarılmış.`,
+        data: {
+          orderId: order.id,
+          orderNumber: order.orderNumber,
+          odooOrderId: order.odooOrderId,
+          odooSyncStatus: order.odooSyncStatus,
+          odooSyncError: null
+        }
+      });
+    }
+
+    const syncResult = await syncPrismaOrderToOdoo(prisma, order.id);
+
+    if (syncResult.synced) {
+      return res.status(200).json({
+        success: true,
+        alreadySynced: false,
+        message: `Sipariş #${order.orderNumber} Odoo ERP sistemine başarıyla aktarıldı.`,
+        data: {
+          orderId: order.id,
+          orderNumber: order.orderNumber,
+          odooOrderId: syncResult.odooOrderId,
+          odooSyncStatus: syncResult.odooSyncStatus,
+          odooSyncError: null
+        }
+      });
+    }
+
+    return res.status(502).json({
+      success: false,
+      message: `Sipariş #${order.orderNumber} Odoo ERP sistemine aktarılamadı.`,
+      error: syncResult.error,
+      data: {
+        orderId: order.id,
+        orderNumber: order.orderNumber,
+        odooOrderId: null,
+        odooSyncStatus: syncResult.odooSyncStatus,
+        odooSyncError: syncResult.error
+      }
+    });
+  } catch (error) {
+    const safeError = sanitizeOdooError(error);
+    console.error('[SUPER_ADMIN_ODOO_ORDER_SYNC_ERROR]:', safeError);
+    return res.status(500).json({
+      success: false,
+      message: 'Sipariş Odoo senkronizasyonu sırasında beklenmeyen bir hata oluştu.',
+      error: safeError
     });
   }
 });

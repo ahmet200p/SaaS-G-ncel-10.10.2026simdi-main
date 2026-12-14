@@ -160,6 +160,12 @@ async function startServer() {
       CREATE INDEX IF NOT EXISTS "CustomerQuote_userId_idx" ON "CustomerQuote"("userId");
       CREATE INDEX IF NOT EXISTS "CustomerQuote_tenantId_idx" ON "CustomerQuote"("tenantId");
       CREATE INDEX IF NOT EXISTS "CustomerQuote_customerName_idx" ON "CustomerQuote"("customerName");
+      ALTER TABLE "Tenant" ADD COLUMN IF NOT EXISTS "odooPartnerId" INTEGER;
+      ALTER TABLE "CustomerProfile" ADD COLUMN IF NOT EXISTS "odooPartnerId" INTEGER;
+      ALTER TABLE "Product" ADD COLUMN IF NOT EXISTS "odooProductId" INTEGER;
+      ALTER TABLE "Order" ADD COLUMN IF NOT EXISTS "odooOrderId" INTEGER;
+      ALTER TABLE "Order" ADD COLUMN IF NOT EXISTS "odooSyncStatus" TEXT;
+      ALTER TABLE "Order" ADD COLUMN IF NOT EXISTS "odooSyncError" TEXT;
     `);
   } catch (e) {}
 

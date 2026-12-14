@@ -16,6 +16,7 @@ const axios = require('axios');
 const authController = require('../controllers/authController');
 const { registerLimiter } = require('../middleware/rateLimiter');
 const { estimateLaborTime, getRecommendedTogether, executeDeepCrossReferenceSearch, searchVinNumber } = require('../services/partsCatalogService');
+const { isOdooConfigured, syncPrismaOrderToOdoo } = require('../services/odooService');
 
 // ============================================================================
 // Multi-Tenant Güvenlik Ara Yazılımı (Tenant Isolation Middleware)
@@ -2286,6 +2287,18 @@ router.post('/orders', orderLimiter, async (req, res) => {
             ord.id
           );
         } catch (_) {}
+      }
+    }
+
+    // Odoo 18 ERP Sipariş Aktarımı (Fail-Safe: Hata olsa bile sipariş yanıtı kesinlikle bozulmaz)
+    if (isOdooConfigured() && createdOrders.length > 0) {
+      const customerFallbackEmail = (req.user && req.user.email) ? req.user.email : null;
+      for (const ord of createdOrders) {
+        try {
+          await syncPrismaOrderToOdoo(prisma, ord.id, customerFallbackEmail);
+        } catch (odooErr) {
+          console.error('[STORE_ORDER_ODOO_SYNC_ERR]:', odooErr && odooErr.message ? odooErr.message : odooErr);
+        }
       }
     }
 

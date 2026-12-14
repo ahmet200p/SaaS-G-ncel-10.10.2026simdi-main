@@ -76,6 +76,7 @@ model Tenant {
   themeColor       String            @default("#2563eb")
   isActive         Boolean           @default(true)
   status           String?           @default("PENDING") // PENDING, APPROVED, REJECTED
+  odooPartnerId    Int?              // Odoo 18 ERP res.partner ID (Bayi)
 
   // İlişkiler (1-n)
   users            User[]
@@ -127,6 +128,9 @@ model Product {
   // Bayi İlişkisi (prompt.md Mimarisi - Product modelini BAYI ile ilişkilendir)
   bayiId             String?
   bayi               Tenant?       @relation("BayiProducts", fields: [bayiId], references: [id], onDelete: SetNull)
+
+  // Odoo 18 ERP Entegrasyonu
+  odooProductId      Int?          // Odoo product.product ID
 
   tenantProducts       TenantProduct[]
   partCrossReferences  PartCrossReference[]
@@ -212,6 +216,7 @@ model CustomerProfile {
   discountRate    Float            @default(0.0) // %20.0 iskonto
   balance         Float            @default(0.0) // Açık cari bakiye (₺)
   currentBalance  Float            @default(0.0) // Açık cari bakiye (Float, prompt gereksinimi)
+  odooPartnerId   Int?             // Odoo 18 ERP res.partner ID (Müşteri)
 
   orders          Order[]
   customerLedgers CustomerLedger[]
@@ -252,6 +257,11 @@ model Order {
   trackingNumber String?         // Kargo Takip Barkod Numarası
   shippingAddress String?        // Sipariş anındaki teslimat ve irsaliye adresi (Snapshot)
   vin            String?         // Akıllı Garaj Şasi Numarası ilişkisi
+
+  // Odoo 18 ERP Sipariş Senkronizasyonu
+  odooOrderId    Int?            // Odoo sale.order ID
+  odooSyncStatus String?         // PENDING, SYNCED, FAILED
+  odooSyncError  String?         // Hata durumunda kısa hata mesajı
 
   items          OrderItem[]
   stockMovements StockMovement[]
