@@ -16,7 +16,7 @@ const axios = require('axios');
 const authController = require('../controllers/authController');
 const { registerLimiter } = require('../middleware/rateLimiter');
 const { estimateLaborTime, getRecommendedTogether, executeDeepCrossReferenceSearch, searchVinNumber } = require('../services/partsCatalogService');
-const { isOdooConfigured, syncPrismaOrderToOdoo } = require('../services/odooService');
+const { isOdooConfigured, getMissingOdooEnvVars, syncPrismaOrderToOdoo } = require('../services/odooService');
 
 // ============================================================================
 // Multi-Tenant Güvenlik Ara Yazılımı (Tenant Isolation Middleware)
@@ -2291,14 +2291,19 @@ router.post('/orders', orderLimiter, async (req, res) => {
     }
 
     // Odoo 18 ERP Sipariş Aktarımı (Fail-Safe: Hata olsa bile sipariş yanıtı kesinlikle bozulmaz)
-    if (isOdooConfigured() && createdOrders.length > 0) {
-      const customerFallbackEmail = (req.user && req.user.email) ? req.user.email : null;
-      for (const ord of createdOrders) {
-        try {
-          await syncPrismaOrderToOdoo(prisma, ord.id, customerFallbackEmail);
-        } catch (odooErr) {
-          console.error('[STORE_ORDER_ODOO_SYNC_ERR]:', odooErr && odooErr.message ? odooErr.message : odooErr);
+    if (createdOrders.length > 0) {
+      if (isOdooConfigured()) {
+        const customerFallbackEmail = (req.user && req.user.email) ? req.user.email : null;
+        for (const ord of createdOrders) {
+          try {
+            console.log(`🔄 [ODOO_SYNC_START] Sipariş #${ord.orderNumber} (${ord.id}) Odoo ERP'ye gönderiliyor...`);
+            await syncPrismaOrderToOdoo(prisma, ord.id, customerFallbackEmail, ord);
+          } catch (odooErr) {
+            console.error('[STORE_ORDER_ODOO_SYNC_ERR]:', odooErr && odooErr.message ? odooErr.message : odooErr);
+          }
         }
+      } else {
+        console.warn(`⚠️ [ODOO_SYNC_SKIPPED] Sipariş(ler) Odoo'ya gönderilmedi. Eksik ortam değişkenleri: ${getMissingOdooEnvVars().join(', ')}`);
       }
     }
 

@@ -25,6 +25,7 @@ const quoteRoutes = require('./routes/quote.routes');
 const securityHeaders = require('./middleware/security');
 const { tenantApiKeyInterceptor } = require('./middleware/tenantApiKey');
 const { apiLimiter } = require('./middleware/rateLimiter');
+const { isOdooConfigured } = require('./services/odooService');
 
 let compressionMiddleware = null;
 try {
@@ -264,7 +265,8 @@ app.get('/api/health', (req, res) => {
     timestamp: new Date().toISOString(),
     service: 'B2B Multi-Tenant Spare Parts SaaS API',
     uptime: process.uptime(),
-    schemaVersion: app.locals.schemaVersion || null
+    schemaVersion: app.locals.schemaVersion || null,
+    odooConfigured: isOdooConfigured()
   });
 });
 

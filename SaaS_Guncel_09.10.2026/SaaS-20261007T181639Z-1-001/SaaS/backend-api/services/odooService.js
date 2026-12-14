@@ -29,12 +29,38 @@ function cleanEnvValue(value) {
  * .env / process.env üzerinden Odoo bağlantı ayarlarını okur.
  */
 function getOdooConfig() {
-  const url = cleanEnvValue(process.env.ODOO_URL).replace(/\/+$/, '');
+  const rawUrl = cleanEnvValue(process.env.ODOO_URL)
+    .replace(/\/+$/, '')
+    .replace(/\/(web|odoo|jsonrpc)\/?$/i, '')
+    .replace(/\/+$/, '');
   const db = cleanEnvValue(process.env.ODOO_DB);
   const user = cleanEnvValue(process.env.ODOO_USER);
   const apiKey = cleanEnvValue(process.env.ODOO_API_KEY);
 
-  return { url, db, user, apiKey };
+  return { url: rawUrl, db, user, apiKey };
+}
+
+/**
+ * Eksik Odoo ortam değişkenlerinin adlarını döner (loglama için; değer/sır içermez).
+ */
+function getMissingOdooEnvVars() {
+  const { url, db, user, apiKey } = getOdooConfig();
+  const missing = [];
+  if (!url) missing.push('ODOO_URL');
+  if (!db) missing.push('ODOO_DB');
+  if (!user) missing.push('ODOO_USER');
+  if (!apiKey) missing.push('ODOO_API_KEY');
+  return missing;
+}
+
+/**
+ * Odoo create çağrısından dönen int veya [int] sonucunu tekil sayısal ID'ye çevirir.
+ */
+function normalizeCreatedId(val) {
+  if (Array.isArray(val)) {
+    return val.length > 0 ? Number(val[0]) : NaN;
+  }
+  return Number(val);
 }
 
 /**
@@ -99,7 +125,10 @@ async function jsonRpc(service, method, args = []) {
     if (fetchErr && (fetchErr.name === 'TimeoutError' || fetchErr.name === 'AbortError')) {
       throw new Error(`Odoo sunucusu ${ODOO_TIMEOUT_MS / 1000} saniye içinde yanıt vermedi (zaman aşımı).`);
     }
-    throw new Error(`Odoo bağlantı hatası: ${sanitizeErrorMessage(fetchErr)}`);
+    const causeDetail = fetchErr && fetchErr.cause
+      ? ` (${fetchErr.cause.code || fetchErr.cause.message || String(fetchErr.cause)})`
+      : '';
+    throw new Error(`Odoo bağlantı hatası: ${sanitizeErrorMessage(fetchErr)}${causeDetail}`);
   }
 
   const rawText = await response.text();
@@ -244,7 +273,7 @@ async function ensureOdooPartner({ name, email, phone } = {}) {
   if (cleanPhone) partnerVals.phone = cleanPhone;
 
   const createdId = await executeKw('res.partner', 'create', [partnerVals]);
-  return Number(createdId);
+  return normalizeCreatedId(createdId);
 }
 
 /**
@@ -281,8 +310,20 @@ async function ensureOdooProduct({ name, oemCode, price } = {}) {
     productVals.default_code = cleanCode;
   }
 
-  const createdId = await executeKw('product.product', 'create', [productVals]);
-  return Number(createdId);
+  try {
+    const createdId = await executeKw('product.product', 'create', [productVals]);
+    return normalizeCreatedId(createdId);
+  } catch (createErr) {
+    // Stok (stock) modülü kurulu değilse is_storable alanı tanımsız olabilir; güvenli geri dönüş
+    const msg = createErr && createErr.message ? String(createErr.message) : '';
+    if (msg.includes('is_storable')) {
+      const fallbackVals = { ...productVals };
+      delete fallbackVals.is_storable;
+      const createdId = await executeKw('product.product', 'create', [fallbackVals]);
+      return normalizeCreatedId(createdId);
+    }
+    throw createErr;
+  }
 }
 
 /**
@@ -357,7 +398,7 @@ async function createOdooSaleOrder({ orderNumber, customer = {}, items = [] } = 
   };
 
   const createdOrderId = await executeKw('sale.order', 'create', [saleOrderVals]);
-  return Number(createdOrderId);
+  return normalizeCreatedId(createdOrderId);
 }
 
 /**
@@ -394,42 +435,71 @@ async function fetchOdooStocks() {
  * ve Product (odooProductId) alanlarını güvenli şekilde günceller.
  * Asla dışarıya yakalanmamış hata fırlatmaz (Fail-Safe).
  */
-async function syncPrismaOrderToOdoo(prisma, orderId, fallbackCustomerEmail = null) {
+async function syncPrismaOrderToOdoo(prisma, orderId, fallbackCustomerEmail = null, prefetchedOrder = null) {
   if (!isOdooConfigured()) {
+    const missing = getMissingOdooEnvVars();
+    console.warn(`⚠️ [ODOO_SYNC_SKIPPED] Sipariş (${orderId}) aktarılmadı. Eksik ortam değişkenleri: ${missing.join(', ')}`);
     return {
       synced: false,
       skipped: true,
       odooOrderId: null,
       odooSyncStatus: null,
-      error: 'Odoo yapılandırılmamış.'
+      error: `Odoo yapılandırılmamış (eksik: ${missing.join(', ')}).`
     };
   }
 
   try {
-    const order = await prisma.order.findUnique({
-      where: { id: orderId },
-      include: {
-        customer: {
-          include: {
-            user: {
-              select: { id: true, email: true, name: true }
+    let order = null;
+    try {
+      order = await prisma.order.findUnique({
+        where: { id: orderId },
+        include: {
+          customer: {
+            include: {
+              user: {
+                select: { id: true, email: true, name: true }
+              }
             }
-          }
-        },
-        musteri: {
-          select: { id: true, email: true, name: true }
-        },
-        items: {
-          include: {
-            tenantProduct: {
-              include: {
-                product: true
+          },
+          musteri: {
+            select: { id: true, email: true, name: true }
+          },
+          items: {
+            include: {
+              tenantProduct: {
+                include: {
+                  product: true
+                }
               }
             }
           }
         }
+      });
+    } catch (prismaQueryErr) {
+      console.warn(`⚠️ [ODOO_ORDER_QUERY_FALLBACK] Tam Prisma sorgusu başarısız (${sanitizeErrorMessage(prismaQueryErr)}), bellek içi sipariş verisiyle devam ediliyor.`);
+      order = prefetchedOrder || null;
+      if (!order) {
+        order = await prisma.order.findUnique({
+          where: { id: orderId },
+          include: {
+            customer: true,
+            items: {
+              include: {
+                tenantProduct: {
+                  include: {
+                    product: true
+                  }
+                }
+              }
+            }
+          }
+        });
       }
-    });
+    }
+
+    if (!order && prefetchedOrder) {
+      order = prefetchedOrder;
+    }
 
     if (!order) {
       return {
@@ -560,6 +630,7 @@ async function syncPrismaOrderToOdoo(prisma, orderId, fallbackCustomerEmail = nu
 
 module.exports = {
   isOdooConfigured,
+  getMissingOdooEnvVars,
   jsonRpc,
   authenticate,
   executeKw,

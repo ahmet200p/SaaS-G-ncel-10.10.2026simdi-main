@@ -655,6 +655,14 @@ async function bootstrap() {
     console.log(`🏪 Tenant API:  http://localhost:${PORT}/api/tenant/catalog`);
     console.log(`🛒 Store API:   http://localhost:${PORT}/api/store/products`);
     console.log(`🩺 Health:      http://localhost:${PORT}/api/health`);
+    try {
+      const { isOdooConfigured, getMissingOdooEnvVars } = require('./services/odooService');
+      if (isOdooConfigured()) {
+        console.log(`🔗 Odoo ERP:    AKTİF (DB: ${process.env.ODOO_DB})`);
+      } else {
+        console.log(`⚠️ Odoo ERP:    PASİF (Eksik: ${getMissingOdooEnvVars().join(', ')})`);
+      }
+    } catch (_) {}
     console.log(`====================================================`);
   });
 
